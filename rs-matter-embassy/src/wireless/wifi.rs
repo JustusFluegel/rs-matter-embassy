@@ -3,9 +3,12 @@ use core::pin::pin;
 
 use crate::ble::BtpGattContext;
 use embassy_net::driver::Driver;
+use embassy_net::iface::Iface;
 use embassy_net::Pool;
 
-use crate::enet::{create_enet_stack, EnetNetif, EnetPool, EnetStack};
+use crate::enet::{
+    create_enet_stack, EnetNetif, EnetPool, EnetRunner, EnetStack, EnetStackStorage,
+};
 use crate::enet::{EnetMatterTcpBuffers, EnetMatterTcpBuffersAccess};
 use crate::eth::{remove_iface, EmbassyNetContext, EnetContextRef};
 use crate::matter::crypto::Rng;
@@ -204,6 +207,12 @@ where
         self.runner.tcp_config = tcp_config;
         self
     }
+
+    /// Run over Ethernet too: see [`EnetWifiRunner::with_ethernet`].
+    pub fn with_ethernet(mut self, driver: &'a mut (dyn Driver + 'a)) -> Self {
+        self.runner = self.runner.with_ethernet(driver);
+        self
+    }
 }
 
 /// What the Wifi drivers have in common, whatever their radio: running a task of
@@ -218,6 +227,7 @@ pub struct EnetWifiRunner<'a, R, P: 'static> {
     tcp_config: &'a TcpConfig,
     context: EnetContextRef<'a>,
     ble_context: &'a BtpGattContext,
+    ethernet: Option<&'a mut (dyn Driver + 'a)>,
 }
 
 impl<'a, R, P> EnetWifiRunner<'a, R, P>
@@ -246,7 +256,19 @@ where
             tcp_config: &Self::DEFAULT_TCP_CONFIG,
             context: context.parts(),
             ble_context,
+            ethernet: None,
         }
+    }
+
+    /// Run over Ethernet too, with the given `embassy-net` driver.
+    ///
+    /// The Ethernet interface has the MAC address of its driver, and its own link and IP
+    /// addresses. Matter prefers it, and runs over Wifi while Ethernet has no link or no address.
+    ///
+    /// The packet pool has to have room for the buffers of both drivers.
+    pub fn with_ethernet(mut self, driver: &'a mut (dyn Driver + 'a)) -> Self {
+        self.ethernet = Some(driver);
+        self
     }
 
     /// Configure the Matter-over-TCP timeouts and keep-alive settings for this interface.
@@ -293,24 +315,29 @@ where
         let mut seed = [0; core::mem::size_of::<u64>()];
         rand.fill_bytes(&mut seed);
 
-        let (iface, mut runner) = create_enet_stack(
+        let (ifaces, mut runner) = EnetWifiIfaces::create(
             &mut driver,
+            self.ethernet.as_mut().map(|driver| &mut **driver as _),
             &mut self.pool,
             &mut storage,
             u64::from_le_bytes(seed),
         )?;
-        let _iface_guard = scopeguard::guard(iface, remove_iface);
+        let _iface_guard = scopeguard::guard(ifaces, EnetWifiIfaces::remove);
 
         #[cfg(feature = "_matter-tcp")]
         let net_stack = EnetStack::new_with_tcp_slots(
-            iface,
+            ifaces.first(),
             self.context.tcp_buffers,
             self.context.matter_tcp_buffers,
             self.tcp_config,
         );
         #[cfg(not(feature = "_matter-tcp"))]
-        let net_stack = EnetStack::new(iface);
-        let netif = EnetNetif::new(iface, InterfaceTypeEnum::WiFi);
+        let net_stack = EnetStack::new(ifaces.first());
+        let net_stack = match ifaces.fallback() {
+            Some(fallback) => net_stack.with_fallback(fallback),
+            None => net_stack,
+        };
+        let netif = ifaces.netif();
 
         let mut main = pin!(task.run(&net_stack, &netif, &net_ctl, mdns));
         let mut run = pin!(async {
@@ -345,24 +372,29 @@ where
         let mut seed = [0; core::mem::size_of::<u64>()];
         rand.fill_bytes(&mut seed);
 
-        let (iface, mut runner) = create_enet_stack(
+        let (ifaces, mut runner) = EnetWifiIfaces::create(
             &mut driver,
+            self.ethernet.as_mut().map(|driver| &mut **driver as _),
             &mut self.pool,
             &mut storage,
             u64::from_le_bytes(seed),
         )?;
-        let _iface_guard = scopeguard::guard(iface, remove_iface);
+        let _iface_guard = scopeguard::guard(ifaces, EnetWifiIfaces::remove);
 
         #[cfg(feature = "_matter-tcp")]
         let net_stack = EnetStack::new_with_tcp_slots(
-            iface,
+            ifaces.first(),
             self.context.tcp_buffers,
             self.context.matter_tcp_buffers,
             self.tcp_config,
         );
         #[cfg(not(feature = "_matter-tcp"))]
-        let net_stack = EnetStack::new(iface);
-        let netif = EnetNetif::new(iface, InterfaceTypeEnum::WiFi);
+        let net_stack = EnetStack::new(ifaces.first());
+        let net_stack = match ifaces.fallback() {
+            Some(fallback) => net_stack.with_fallback(fallback),
+            None => net_stack,
+        };
+        let netif = ifaces.netif();
 
         let mut main = pin!(task.run(&net_stack, &netif, &net_ctl, mdns, &mut gatt));
         let mut run = pin!(async {
@@ -372,5 +404,74 @@ where
         });
 
         select(&mut main, &mut run).coalesce().await
+    }
+}
+
+/// The interfaces of a run of `EnetWifiRunner`
+#[derive(Copy, Clone)]
+struct EnetWifiIfaces<'d> {
+    wifi: Iface<'d>,
+    /// Preferred over Wifi
+    ethernet: Option<Iface<'d>>,
+}
+
+impl<'d> EnetWifiIfaces<'d> {
+    fn create<P>(
+        wifi: &'d mut dyn Driver,
+        ethernet: Option<&'d mut (dyn Driver + 'd)>,
+        pool: &'d mut EnetPool<P>,
+        storage: &'d mut EnetStackStorage,
+        seed: u64,
+    ) -> Result<(Self, EnetRunner<'d>), Error>
+    where
+        P: Pool,
+    {
+        let Some(ethernet) = ethernet else {
+            let (wifi, runner) = create_enet_stack(wifi, pool, storage, seed)?;
+
+            return Ok((
+                Self {
+                    wifi,
+                    ethernet: None,
+                },
+                runner,
+            ));
+        };
+
+        let (ethernet, mut runner) = create_enet_stack(ethernet, pool, storage, seed)?;
+        let guard = scopeguard::guard(ethernet, remove_iface);
+        let wifi = runner.add_fallback(wifi)?;
+
+        Ok((
+            Self {
+                wifi,
+                ethernet: Some(scopeguard::ScopeGuard::into_inner(guard)),
+            },
+            runner,
+        ))
+    }
+
+    fn first(&self) -> Iface<'d> {
+        self.ethernet.unwrap_or(self.wifi)
+    }
+
+    fn fallback(&self) -> Option<Iface<'d>> {
+        self.ethernet.map(|_| self.wifi)
+    }
+
+    fn netif(&self) -> EnetNetif<'d> {
+        match self.ethernet {
+            Some(ethernet) => EnetNetif::new(ethernet, InterfaceTypeEnum::Ethernet)
+                .with_fallback(self.wifi, InterfaceTypeEnum::WiFi),
+            None => EnetNetif::new(self.wifi, InterfaceTypeEnum::WiFi),
+        }
+    }
+
+    fn remove(self) {
+        remove_iface(self.wifi);
+
+        if let Some(ethernet) = self.ethernet {
+            remove_iface(ethernet);
+        }
     }
 }

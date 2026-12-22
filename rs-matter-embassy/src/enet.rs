@@ -2,9 +2,9 @@
 //! UDP: `EnetStack` - a `NetStack` trait implementation for `embassy-net`
 
 use core::cell::UnsafeCell;
-use core::future::{ready, Future};
+use core::future::{pending, poll_fn, ready, Future};
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use core::task::{Context, Waker};
+use core::task::{Context, Poll, Waker};
 
 #[cfg(feature = "_matter-tcp")]
 use embassy_net::config::TCP_SOCKET_COUNT;
@@ -14,11 +14,11 @@ use embassy_net::driver::{
     NotSupported, RxWanted,
 };
 use embassy_net::iface::Iface;
-use embassy_net::raw::RawSocket;
+use embassy_net::raw::{RawMode, RawSocket};
 use embassy_net::route::{Route, RouteOrigin};
 #[cfg(feature = "_matter-tcp")]
 use embassy_net::tcp::{TcpListener, TcpReader, TcpSocket, TcpWriter};
-use embassy_net::udp::UdpSocket;
+use embassy_net::udp::{SendError, UdpSocket};
 use embassy_net::wire::{
     HardwareAddress, Icmpv6Message, Icmpv6Packet, IpAddr as EnetIpAddr, IpCidr, IpProtocol,
     IpVersion, Ipv6Cidr, Ipv6Packet, ListenSocketAddr, NdiscOptionType, NdiscOptions,
@@ -34,7 +34,7 @@ use crate::matter::transport::network::tcp::FRAME_HDR_LEN;
 use crate::matter::transport::network::{Address, NetworkMulticast, NetworkReceive, NetworkSend};
 #[cfg(feature = "_matter-tcp")]
 use crate::matter::transport::MAX_RX_BUF_SIZE;
-use crate::matter::utils::futures::{join, select};
+use crate::matter::utils::futures::{join, select, select3, Either};
 use crate::matter::utils::init::{init, init_array_from_fn, zeroed, Init, UnsafeCellInit};
 use crate::matter::utils::storage::Vec;
 use crate::matter::utils::sync::blocking::CellMutex;
@@ -136,7 +136,7 @@ const TIMEOUT_PERIOD_SECS: u8 = 5;
 /// The type of the Route Information Option of router advertisements (RFC 4191)
 const NDISC_ROUTE_INFORMATION: u8 = 24;
 
-/// Create an `embassy-net` stack suitable for the `rs-matter` stack, with `driver` as its only
+/// Create an `embassy-net` stack suitable for the `rs-matter` stack, with `driver` as its
 /// interface:
 /// - IPv6 with the link-local address derived from the MAC address, which `embassy-net`
 ///   assigns by itself
@@ -154,7 +154,8 @@ const NDISC_ROUTE_INFORMATION: u8 = 24;
 /// `XARXA_ROUTE_COUNT=19`, in the environment or in the `[env]` section of `.cargo/config.toml`
 /// (see `embassy_net::config`).
 ///
-/// Returns the interface, and the runner of the stack.
+/// Returns the interface, and the runner of the stack. [`EnetRunner::add_fallback`] gives the
+/// stack a second interface.
 pub fn create_enet_stack<'d, P>(
     driver: &'d mut dyn Driver,
     pool: &'d mut EnetPool<P>,
@@ -166,6 +167,18 @@ where
 {
     let (stack, runner) = Stack::new(storage.get(), pool.get(), seed);
 
+    let iface = add_iface(stack, driver)?;
+
+    Ok((
+        iface,
+        EnetRunner {
+            runner,
+            ifaces: EnetIfaces::new(iface),
+        },
+    ))
+}
+
+fn add_iface<'d>(stack: Stack<'d>, driver: &'d mut dyn Driver) -> Result<Iface<'d>, Error> {
     let iface = stack.add_iface_borrowed(driver).map_err(to_net_error)?;
     iface
         .set_dhcpv4(Some(Default::default()))
@@ -174,20 +187,91 @@ where
         .set_slaac(Some(Default::default()))
         .map_err(to_net_error)?;
 
-    Ok((iface, EnetRunner { runner, iface }))
+    Ok(iface)
+}
+
+/// The interfaces the Matter stack runs over: one, or two of which `first` is preferred
+#[derive(Copy, Clone)]
+struct EnetIfaces<'d> {
+    first: Iface<'d>,
+    fallback: Option<Iface<'d>>,
+}
+
+impl<'d> EnetIfaces<'d> {
+    const fn new(first: Iface<'d>) -> Self {
+        Self {
+            first,
+            fallback: None,
+        }
+    }
+
+    /// Whether the fallback is the interface to use now. This is the choice the Matter stack
+    /// makes among the interfaces of [`EnetNetif`], for the one it announces over mDNS.
+    fn is_fallback_active(&self) -> bool {
+        self.fallback
+            .is_some_and(|fallback| iface_rank(fallback) > iface_rank(self.first))
+    }
+}
+
+/// How suitable the interface is for Matter, as the Matter stack ranks it: `0` if it is not,
+/// else the higher the better
+fn iface_rank(iface: Iface<'_>) -> u8 {
+    let (mut ipv4, mut ipv6, mut link_local) = (false, false, false);
+
+    if iface.is_link_up() {
+        for addr in iface.ip_addrs() {
+            match addr.cidr.address() {
+                EnetIpAddr::V4(_) => ipv4 = true,
+                EnetIpAddr::V6(addr) => {
+                    ipv6 = true;
+                    link_local |= addr.is_unicast_link_local();
+                }
+            }
+        }
+    }
+
+    match (ipv6, ipv4, link_local) {
+        (false, _, _) => 0,
+        (true, false, _) => 1,
+        (true, true, false) => 2,
+        (true, true, true) => 3,
+    }
 }
 
 /// The runner of an `embassy-net` stack created with [`create_enet_stack`]
 pub struct EnetRunner<'d> {
     runner: Runner<'d>,
-    iface: Iface<'d>,
+    ifaces: EnetIfaces<'d>,
 }
 
-impl EnetRunner<'_> {
+impl<'d> EnetRunner<'d> {
+    /// Add a second interface to the stack, for when the first one has no link or no address,
+    /// set up as [`create_enet_stack`] does the first one. It has its own MAC address, link and
+    /// IP addresses.
+    ///
+    /// Give it to [`EnetStack::with_fallback`] and [`EnetNetif::with_fallback`] too.
+    pub fn add_fallback(&mut self, driver: &'d mut dyn Driver) -> Result<Iface<'d>, Error> {
+        if self.ifaces.fallback.is_some() {
+            Err(ErrorCode::ResourceExhausted)?;
+        }
+
+        let iface = add_iface(self.ifaces.first.stack(), driver)?;
+        self.ifaces.fallback = Some(iface);
+
+        Ok(iface)
+    }
+
     /// Run the stack, and keep the routes of the Route Information Options of router
     /// advertisements, which `embassy-net` ignores
     pub async fn run(&mut self) -> ! {
-        join(self.runner.run(), run_route_info(self.iface)).await.0
+        let first = run_route_info(self.ifaces.first);
+        let fallback = async {
+            if let Some(iface) = self.ifaces.fallback {
+                run_route_info(iface).await;
+            }
+        };
+
+        join(self.runner.run(), join(first, fallback)).await.0
     }
 }
 
@@ -279,13 +363,21 @@ impl RouteInfo {
 /// Keep the routes of the Route Information Options of the router advertisements that reach
 /// `iface`, for as long as the stack runs
 async fn run_route_info(iface: Iface<'_>) {
-    let Ok(socket) = RawSocket::new(iface.stack(), Some(IpVersion::V6), Some(IpProtocol::Icmpv6))
-    else {
+    let Ok(mut socket) = RawSocket::new_unbound(iface.stack()) else {
         warn!(
             "No raw socket for the routes of router advertisements: raise `XARXA_RAW_SOCKET_COUNT`"
         );
         return;
     };
+
+    // A new socket is not bound yet
+    unwrap!(socket.bind_to_iface(Some(iface.handle())).ok());
+    unwrap!(socket
+        .bind(RawMode::Ip {
+            version: Some(IpVersion::V6),
+            protocol: Some(IpProtocol::Icmpv6),
+        })
+        .ok());
 
     loop {
         // A bound socket does not fail
@@ -487,24 +579,91 @@ pub const MDNS_MULTICAST_MAC_IPV6: [u8; 6] = [0x33, 0x33, 0x00, 0x00, 0x00, 0xfb
 
 /// A `Netif` trait implementation for `embassy-net`
 pub struct EnetNetif<'d> {
-    iface: Iface<'d>,
-    up: CellMutex<bool>,
-    netif_type: InterfaceTypeEnum,
+    first: EnetNetifIface<'d>,
+    fallback: Option<EnetNetifIface<'d>>,
 }
 
 impl<'d> EnetNetif<'d> {
     /// Create a new `EmbassyNetif` instance
     pub const fn new(iface: Iface<'d>, netif_type: InterfaceTypeEnum) -> Self {
         Self {
-            iface,
-            up: CellMutex::new(false),
-            netif_type,
+            first: EnetNetifIface::new(iface, netif_type),
+            fallback: None,
         }
+    }
+
+    /// Report a second interface too, after the first one, which the Matter stack prefers when
+    /// both are equally suitable
+    pub fn with_fallback(mut self, iface: Iface<'d>, netif_type: InterfaceTypeEnum) -> Self {
+        self.fallback = Some(EnetNetifIface::new(iface, netif_type));
+        self
     }
 }
 
 impl NetifDiag for EnetNetif<'_> {
     fn netifs(&self, f: &mut dyn FnMut(&NetifInfo) -> Result<(), Error>) -> Result<(), Error> {
+        let Some(fallback) = &self.fallback else {
+            // The index is not used with one interface
+            return self.first.report("enet", 0, f);
+        };
+
+        self.first.report("enet0", FIRST_NETIF_INDEX, f)?;
+        fallback.report("enet1", FALLBACK_NETIF_INDEX, f)
+    }
+}
+
+impl NetChangeNotif for EnetNetif<'_> {
+    async fn wait_changed(&self) {
+        // Embassy has no notification for changes of the addresses only, so check for these
+        // from time to time
+        select3(
+            self.first.wait_changed(),
+            async {
+                match &self.fallback {
+                    Some(fallback) => fallback.wait_changed().await,
+                    None => pending().await,
+                }
+            },
+            Timer::after(Duration::from_secs(TIMEOUT_PERIOD_SECS as _)),
+        )
+        .await;
+
+        self.first.update();
+        if let Some(fallback) = &self.fallback {
+            fallback.update();
+        }
+    }
+}
+
+/// The index of the first interface of two. `0` stands for all interfaces when binding a socket.
+const FIRST_NETIF_INDEX: u32 = 1;
+
+/// The index of the fallback interface
+const FALLBACK_NETIF_INDEX: u32 = 2;
+
+/// One interface of `EnetNetif`
+struct EnetNetifIface<'d> {
+    iface: Iface<'d>,
+    netif_type: InterfaceTypeEnum,
+    /// Whether the link and the IP configuration were up when last looked at
+    up: CellMutex<(bool, bool)>,
+}
+
+impl<'d> EnetNetifIface<'d> {
+    const fn new(iface: Iface<'d>, netif_type: InterfaceTypeEnum) -> Self {
+        Self {
+            iface,
+            netif_type,
+            up: CellMutex::new((false, false)),
+        }
+    }
+
+    fn report(
+        &self,
+        name: &str,
+        netif_index: u32,
+        f: &mut dyn FnMut(&NetifInfo) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         let mut ipv4_addrs = Vec::<Ipv4Addr, IFACE_ADDR_COUNT>::new();
         let mut ipv6_addrs = Vec::<Ipv6Addr, IFACE_ADDR_COUNT>::new();
 
@@ -525,7 +684,7 @@ impl NetifDiag for EnetNetif<'_> {
         }
 
         f(&NetifInfo {
-            name: "enet",
+            name,
             operational: self.iface.is_link_up(),
             offprem_svc_reachable_ipv4: None,
             offprem_svc_reachable_ipv6: None,
@@ -533,33 +692,36 @@ impl NetifDiag for EnetNetif<'_> {
             ipv4_addrs: &ipv4_addrs,
             ipv6_addrs: &ipv6_addrs,
             netif_type: self.netif_type,
-            netif_index: 0, // Not used on baremetal
-        })?;
-
-        Ok(())
+            netif_index,
+        })
     }
-}
 
-impl NetChangeNotif for EnetNetif<'_> {
+    /// Wait until the link or the IP configuration is not as when last looked at
     async fn wait_changed(&self) {
-        // Embassy does have a `wait_config_up/down` but no `wait_config_change`
-        // Use a timer as a workaround
+        let (link_up, config_up) = self.up.lock(|up| *up);
 
-        if self.up.lock(|up| *up) {
-            select(
-                self.iface.wait_config_down(),
-                Timer::after(Duration::from_secs(TIMEOUT_PERIOD_SECS as _)),
-            )
-            .await;
-        } else {
-            select(
-                self.iface.wait_config_up(),
-                Timer::after(Duration::from_secs(TIMEOUT_PERIOD_SECS as _)),
-            )
-            .await;
-        }
+        select(
+            async {
+                if link_up {
+                    self.iface.wait_link_down().await
+                } else {
+                    self.iface.wait_link_up().await
+                }
+            },
+            async {
+                if config_up {
+                    self.iface.wait_config_down().await
+                } else {
+                    self.iface.wait_config_up().await
+                }
+            },
+        )
+        .await;
+    }
 
-        self.up.lock(|up| *up = self.iface.is_config_up());
+    fn update(&self) {
+        self.up
+            .lock(|up| *up = (self.iface.is_link_up(), self.iface.is_config_up()));
     }
 }
 
@@ -591,7 +753,7 @@ pub fn multicast_mac_for_link_local_ipv6(ip: &Ipv6Addr) -> [u8; 6] {
     mac
 }
 
-/// The identity of the native stack of `EnetStack`: the `embassy-net` interface, and through it
+/// The identity of the native stack of `EnetStack`: the (first) `embassy-net` interface, and through it
 /// its stack, for a task that runs with `NetStack::run_native`, e.g. to open TCP sockets on it
 pub struct EnetStackId;
 
@@ -601,7 +763,8 @@ impl NativeStackId for EnetStackId {
 
 /// An implementation of `NetStack` for the `embassy-net` stack
 ///
-/// The Matter stack opens two UDP sockets on it, its own and the one of the mDNS responder, and
+/// The Matter stack opens two UDP sockets on it, its own and the one of the mDNS responder (its
+/// own is one more with a second interface, see [`EnetStack::with_fallback`]), and
 /// with a `large-buffers-*` feature, one TCP listener and up to `SOCKETS` TCP sockets (see
 /// [`EnetMatterTcpBuffers`]). `embassy-net` sizes its tables of sockets at build time, with the
 /// `XARXA_UDP_SOCKET_COUNT`, `XARXA_TCP_SOCKET_COUNT` and `XARXA_TCP_LISTENER_COUNT` environment
@@ -611,7 +774,7 @@ impl NativeStackId for EnetStackId {
 /// cannot hold the sockets of the Matter stack.
 #[derive(Copy, Clone)]
 pub struct EnetStack<'a> {
-    iface: Iface<'a>,
+    ifaces: EnetIfaces<'a>,
     #[cfg(feature = "_matter-tcp")]
     tcp: Option<EnetTcpStack<'a>>,
 }
@@ -620,10 +783,21 @@ impl<'a> EnetStack<'a> {
     /// Create a new `EnetStack` instance over the given interface
     pub const fn new(iface: Iface<'a>) -> Self {
         Self {
-            iface,
+            ifaces: EnetIfaces::new(iface),
             #[cfg(feature = "_matter-tcp")]
             tcp: None,
         }
+    }
+
+    /// Run over a second interface of the same stack too (see [`EnetRunner::add_fallback`]),
+    /// while the first one has no link or no address.
+    ///
+    /// The Matter socket receives from both. It answers a peer over the interface the peer was
+    /// last heard on, and sends everything else over the first interface if that is as suitable
+    /// as the second one. When the interface to use changes, it is used for all peers.
+    pub fn with_fallback(mut self, iface: Iface<'a>) -> Self {
+        self.ifaces.fallback = Some(iface);
+        self
     }
 
     /// Create a new `EnetStack` instance with Matter-over-TCP enabled.
@@ -650,7 +824,7 @@ impl<'a> EnetStack<'a> {
         tcp_config: &'a TcpConfig,
     ) -> Self {
         Self {
-            iface,
+            ifaces: EnetIfaces::new(iface),
             tcp: Some(EnetTcpStack {
                 stack: iface.stack(),
                 tcp_buffers,
@@ -660,17 +834,22 @@ impl<'a> EnetStack<'a> {
         }
     }
 
-    fn bind_socket(&self, addr: &SocketAddr) -> Result<EnetSocket<'a>, Error> {
-        let mut socket =
-            UdpSocket::new(self.iface.stack()).map_err(|_| ErrorCode::ResourceExhausted)?;
+    fn bind_socket(&self, addr: &SocketAddr, interface: u32) -> Result<EnetSocket<'a>, Error> {
+        let EnetIfaces { first, fallback } = self.ifaces;
 
-        socket
-            .bind(listen_addr(addr), ListenSocketAddr::UNSPECIFIED)
-            .map_err(to_net_error)?;
+        let (first, fallback) = match (fallback, interface) {
+            (None, _) | (Some(_), 0) => (first, fallback),
+            (Some(_), FIRST_NETIF_INDEX) => (first, None),
+            (Some(fallback), FALLBACK_NETIF_INDEX) => (fallback, None),
+            _ => Err(ErrorCode::NoNetworkInterface)?,
+        };
 
         Ok(EnetSocket {
-            socket,
-            iface: self.iface,
+            first: EnetIfaceSocket::bind(first, addr)?,
+            fallback: fallback
+                .map(|iface| EnetIfaceSocket::bind(iface, addr))
+                .transpose()?,
+            peers: CellMutex::new(EnetPeers::new()),
         })
     }
 }
@@ -696,9 +875,9 @@ impl<'a> NetStack for EnetStack<'a> {
         &self,
         addr: SocketAddr,
         _ipv4_interface: Ipv4Addr,
-        _ipv6_interface: u32,
+        ipv6_interface: u32,
     ) -> impl Future<Output = Result<Self::Socket<'_>, Error>> {
-        ready(self.bind_socket(&addr))
+        ready(self.bind_socket(&addr, ipv6_interface))
     }
 
     #[cfg(feature = "_matter-tcp")]
@@ -711,7 +890,7 @@ impl<'a> NetStack for EnetStack<'a> {
         T: for<'s> NativeTask<'s, Output = O>,
         O: MaybeSend,
     {
-        let run = EnetStackId::downcast::<<T as NativeTask<'_>>::StackId>(self.iface)
+        let run = EnetStackId::downcast::<<T as NativeTask<'_>>::StackId>(self.ifaces.first)
             .ok()
             .map(|iface| task.run(iface));
 
@@ -1078,10 +1257,196 @@ impl TcpNetworkWrite for EnetTcpWriter<'_, '_> {
     }
 }
 
-/// The UDP socket of `EnetStack`
+/// The UDP socket of `EnetStack`: one `embassy-net` socket for each interface
 pub struct EnetSocket<'a> {
+    first: EnetIfaceSocket<'a>,
+    fallback: Option<EnetIfaceSocket<'a>>,
+    peers: CellMutex<EnetPeers>,
+}
+
+impl<'a> EnetSocket<'a> {
+    fn iter(&self) -> impl Iterator<Item = &EnetIfaceSocket<'a>> {
+        [Some(&self.first), self.fallback.as_ref()]
+            .into_iter()
+            .flatten()
+    }
+
+    fn is_fallback_active(&self, fallback: &EnetIfaceSocket<'a>) -> bool {
+        EnetIfaces {
+            first: self.first.iface,
+            fallback: Some(fallback.iface),
+        }
+        .is_fallback_active()
+    }
+
+    /// The socket to send to `addr` with, and the other one, out of two
+    fn route<'t>(
+        &'t self,
+        fallback: &'t EnetIfaceSocket<'a>,
+        addr: &SocketAddr,
+    ) -> (&'t EnetIfaceSocket<'a>, &'t EnetIfaceSocket<'a>) {
+        let active = self.is_fallback_active(fallback);
+        let heard = self.peers.lock(|peers| {
+            peers.update(active);
+            peers.heard_on(addr)
+        });
+
+        let scope = match addr {
+            SocketAddr::V6(addr) => match addr.scope_id() {
+                FIRST_NETIF_INDEX => Some(false),
+                FALLBACK_NETIF_INDEX => Some(true),
+                _ => None,
+            },
+            SocketAddr::V4(_) => None,
+        };
+
+        // Where the peer is, unless that link is down by now
+        let use_fallback = scope
+            .or(heard)
+            .filter(|use_fallback| {
+                if *use_fallback {
+                    fallback.iface.is_link_up()
+                } else {
+                    self.first.iface.is_link_up()
+                }
+            })
+            .unwrap_or(active);
+
+        if use_fallback {
+            (fallback, &self.first)
+        } else {
+            (&self.first, fallback)
+        }
+    }
+
+    async fn send(&self, data: &[u8], addr: &SocketAddr) -> Result<(), Error> {
+        let Some(fallback) = &self.fallback else {
+            return self
+                .first
+                .socket
+                .send_slice(data, *addr)
+                .await
+                .map_err(to_net_error);
+        };
+
+        loop {
+            let (socket, other) = self.route(fallback, addr);
+
+            if !socket.iface.is_link_up() {
+                // Neither link is up. A driver may not take packets until it is, and waiting for
+                // that would hold up the other interface.
+                Err(ErrorCode::NoNetworkInterface)?;
+            }
+
+            let send = select(
+                socket.socket.send_slice(data, *addr),
+                socket.iface.wait_link_down(),
+            )
+            .await;
+
+            match send {
+                Either::First(Ok(())) => break Ok(()),
+                // E.g. an IPv4 peer, and no IPv4 address on this interface
+                Either::First(Err(SendError::Unaddressable)) if other.iface.is_link_up() => {
+                    break other
+                        .socket
+                        .send_slice(data, *addr)
+                        .await
+                        .map_err(to_net_error)
+                }
+                Either::First(Err(e)) => break Err(to_net_error(e)),
+                // The link went down with the packet still waiting: route it again
+                Either::Second(()) => (),
+            }
+        }
+    }
+}
+
+/// The `embassy-net` socket of an `EnetSocket` for one interface
+struct EnetIfaceSocket<'a> {
     socket: UdpSocket<'a>,
     iface: Iface<'a>,
+}
+
+impl<'a> EnetIfaceSocket<'a> {
+    fn bind(iface: Iface<'a>, addr: &SocketAddr) -> Result<Self, Error> {
+        let mut socket = UdpSocket::new(iface.stack()).map_err(|_| ErrorCode::ResourceExhausted)?;
+
+        socket
+            .bind_to_iface(Some(iface.handle()))
+            .map_err(to_net_error)?;
+        socket
+            .bind(listen_addr(addr), ListenSocketAddr::UNSPECIFIED)
+            .map_err(to_net_error)?;
+
+        Ok(Self { socket, iface })
+    }
+}
+
+/// How many peers `EnetPeers` remembers. The others are answered over the active interface.
+const ENET_PEERS: usize = 4;
+
+/// The interface each peer was last heard on, so that answers leave from the address the peer
+/// sent to
+#[derive(Copy, Clone)]
+struct EnetPeers {
+    /// The peers, and whether they were last heard on the fallback
+    peers: [Option<(SocketAddr, bool)>; ENET_PEERS],
+    /// The entry to overwrite next
+    next: usize,
+    /// Whether the fallback is the active interface
+    fallback_active: bool,
+}
+
+impl EnetPeers {
+    const fn new() -> Self {
+        Self {
+            peers: [None; ENET_PEERS],
+            next: 0,
+            fallback_active: false,
+        }
+    }
+
+    fn hear(&mut self, peer: &SocketAddr, on_fallback: bool) {
+        let known = self
+            .peers
+            .iter_mut()
+            .flatten()
+            .find(|(addr, _)| addr == peer);
+
+        if let Some(known) = known {
+            known.1 = on_fallback;
+        } else {
+            self.peers[self.next] = Some((*peer, on_fallback));
+            self.next = (self.next + 1) % ENET_PEERS;
+        }
+    }
+
+    /// Forget the peers when the active interface changes, so that everything goes over that one
+    /// from then on. Peers which do not follow are remembered again when they are next heard on
+    /// the other one.
+    fn update(&mut self, fallback_active: bool) {
+        if self.fallback_active != fallback_active {
+            *self = Self {
+                fallback_active,
+                ..Self::new()
+            };
+
+            info!(
+                "Matter now runs over the {} interface",
+                if fallback_active { "fallback" } else { "first" }
+            );
+        }
+    }
+
+    /// Whether `peer` was last heard on the fallback, if it is known
+    fn heard_on(&self, peer: &SocketAddr) -> Option<bool> {
+        self.peers
+            .iter()
+            .flatten()
+            .find(|(addr, _)| addr == peer)
+            .map(|(_, on_fallback)| *on_fallback)
+    }
 }
 
 impl NetSocket for EnetSocket<'_> {
@@ -1109,22 +1474,49 @@ impl NetworkSend for &EnetSocket<'_> {
     async fn send_to(&mut self, data: &[u8], addr: Address) -> Result<(), Error> {
         let addr = addr.udp().ok_or(ErrorCode::NoNetworkInterface)?;
 
-        self.socket
-            .send_slice(data, addr)
-            .await
-            .map_err(to_net_error)
+        self.send(data, &addr).await
     }
 }
 
 impl NetworkReceive for &EnetSocket<'_> {
     async fn wait_available(&mut self) -> Result<(), Error> {
-        self.socket.wait_recv_ready().await;
+        poll_fn(|cx| {
+            if self
+                .iter()
+                .any(|socket| socket.socket.poll_recv_ready(cx).is_ready())
+            {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
 
         Ok(())
     }
 
     async fn recv_from(&mut self, buffer: &mut [u8]) -> Result<(usize, Address), Error> {
-        let (packet, meta) = self.socket.recv().await.map_err(to_net_error)?;
+        let (packet, on_fallback) = poll_fn(|cx| {
+            for (index, socket) in self.iter().enumerate() {
+                if let Poll::Ready(packet) = socket.socket.poll_recv(cx) {
+                    return Poll::Ready((packet, index > 0));
+                }
+            }
+
+            Poll::Pending
+        })
+        .await;
+
+        let (packet, meta) = packet.map_err(to_net_error)?;
+        let peer = meta.remote_addr.into();
+
+        if let Some(fallback) = &self.fallback {
+            let active = self.is_fallback_active(fallback);
+            self.peers.lock(|peers| {
+                peers.update(active);
+                peers.hear(&peer, on_fallback);
+            });
+        }
 
         // As the `openthread` UDP sockets do
         let len = packet.len().min(buffer.len());
@@ -1138,17 +1530,27 @@ impl NetworkReceive for &EnetSocket<'_> {
 
         buffer[..len].copy_from_slice(&packet[..len]);
 
-        Ok((len, Address::Udp(meta.remote_addr.into())))
+        Ok((len, Address::Udp(peer)))
     }
 }
 
 impl NetworkMulticast for &EnetSocket<'_> {
     fn join(&mut self, addr: IpAddr) -> impl Future<Output = Result<(), Error>> {
-        ready(self.iface.join_multicast_group(addr).map_err(to_net_error))
+        ready(self.iter().try_for_each(|socket| {
+            socket
+                .iface
+                .join_multicast_group(addr)
+                .map_err(to_net_error)
+        }))
     }
 
     fn leave(&mut self, addr: IpAddr) -> impl Future<Output = Result<(), Error>> {
-        ready(self.iface.leave_multicast_group(addr).map_err(to_net_error))
+        ready(self.iter().try_for_each(|socket| {
+            socket
+                .iface
+                .leave_multicast_group(addr)
+                .map_err(to_net_error)
+        }))
     }
 }
 

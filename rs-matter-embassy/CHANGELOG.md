@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [?.??.?] - ????-??-??
+* New: Ethernet next to Wifi in one node (`EmbassyWifi::with_ethernet`), each with its own MAC address, link and IP addresses. Matter prefers Ethernet, and moves to Wifi and back without a restart as the Ethernet link and address come and go
+  * For other drivers: `EnetRunner::add_fallback`, `EnetStack::with_fallback` and `EnetNetif::with_fallback`
+  * The Matter stack then opens three UDP sockets on `embassy-net` rather than two (`XARXA_UDP_SOCKET_COUNT`), and two raw ones (`XARXA_RAW_SOCKET_COUNT`)
+* Over `embassy-net`, a link that goes up or down is noticed at once, rather than within 5 seconds
 * Breaking: `embassy-sync` 0.9, like `rs-matter` and `openthread`
 * New: `TroubleBtpGattService`: the BTP GATT peripheral of the `trouble` backend over a `trouble-host` stack which the user builds, e.g. to use the central role of the same BLE controller too
 * New: `NimbleBtpGattService`: the same for the `nimble` backend, over a `nimble-rs` host which the user builds; the user passes the events of the host to its `NimbleBtpGattContext` first
